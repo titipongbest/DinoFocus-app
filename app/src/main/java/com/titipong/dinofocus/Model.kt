@@ -171,6 +171,70 @@ fun AppData.withEntryIds(): AppData =
     copy(collection = collection.map { if (it.id.isBlank()) it.copy(id = "${it.ts}-${it.sp}-${it.workSec}") else it })
 
 /**
+ * Splits a finished focus round across local calendar days whenever it crosses midnight.
+ * Example: 23:30 → 00:30 becomes two entries (30 min on the first day, 30 min on the second day).
+ * Whole minutes are distributed across days so their sum matches the round's total whole minutes,
+ * and zero-minute boundary slivers are dropped (unless the whole round is under 1 minute).
+ */
+fun buildRoundEntries(
+    startMs: Long,
+    endMs: Long,
+    sp: String,
+    targetMin: Int,
+    tag: String?,
+    dead: Boolean,
+    zone: ZoneId = ZoneId.systemDefault(),
+    idGen: () -> String = { java.util.UUID.randomUUID().toString() },
+): List<Entry> {
+    val safeStart = minOf(startMs, endMs)
+    val totalMs = endMs - safeStart
+    val totalMin = Math.round(totalMs / 1000.0).toInt() / 60
+
+    if (totalMs <= 0L) {
+        return listOf(Entry(id = idGen(), sp = sp, ts = endMs, workSec = 0, targetMin = targetMin, tag = tag, dead = dead))
+    }
+
+    data class Seg(val ts: Long, val ms: Long)
+    val segs = ArrayList<Seg>(2)
+    var cursor = safeStart
+    while (cursor < endMs) {
+        val day = Instant.ofEpochMilli(cursor).atZone(zone).toLocalDate()
+        val nextMidnight = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        val segEnd = minOf(endMs, nextMidnight)
+        // If this segment ends on midnight, stamp it 1 ms before midnight so Entry.day belongs to this day.
+        val ts = if (segEnd == nextMidnight) nextMidnight - 1 else segEnd
+        segs.add(Seg(ts = ts, ms = segEnd - cursor))
+        cursor = segEnd
+    }
+
+    // Distribute whole minutes across segments (largest-remainder method) so the parts add up to totalMin.
+    val mins = IntArray(segs.size) { (segs[it].ms / 60_000L).toInt() }
+    val deficit = totalMin - mins.sum()
+    if (deficit > 0) {
+        val order = segs.indices.sortedByDescending { segs[it].ms % 60_000L }
+        for (k in 0 until minOf(deficit, order.size)) mins[order[k]]++
+    }
+
+    val kept = segs.indices.filter { mins[it] > 0 }
+    if (kept.isEmpty()) {
+        // Under 1 minute total (e.g. an early give-up): keep a single entry on the day with the most time.
+        val best = segs.indices.maxByOrNull { segs[it].ms } ?: (segs.size - 1)
+        return listOf(Entry(id = idGen(), sp = sp, ts = segs[best].ts, workSec = 0, targetMin = targetMin, tag = tag, dead = dead))
+    }
+    return kept.map { i ->
+        Entry(
+            id = idGen(),
+            sp = sp,
+            ts = segs[i].ts,
+            workSec = mins[i] * 60,
+            targetMin = targetMin,
+            tag = tag,
+            dead = dead,
+        )
+    }
+}
+
+/**
  * Sync merge: union of rounds by id (this device's copy wins on a tie), tags merged by name,
  * daily totals rebuilt from the rounds. This device keeps its own settings and running round.
  */

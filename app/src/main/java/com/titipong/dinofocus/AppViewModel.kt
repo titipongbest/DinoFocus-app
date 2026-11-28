@@ -21,7 +21,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
-import java.time.LocalDate
 import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.math.exp
@@ -40,6 +39,8 @@ data class RoundResult(
     val targetMin: Int,
     val overSec: Int,
     val tag: String?,
+    val startMs: Long,
+    val endMs: Long,
 )
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
@@ -340,10 +341,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun breakCancel() { clearSession(); showToast("ยกเลิกการพักแล้ว") }
     fun breakToFocus() { switchMode(MODE_WORK); start(); fx = FxEvent(Fx.FOCUS) }
 
+    /** Start timestamp of the running session (same formula as TimerService). */
+    private fun currentStartMs(nowMs: Long = now): Long =
+        (data.session.runStart ?: nowMs) - data.session.accumulated
+
+    /** Preview of how the running round would be split if finished right now. */
+    fun activeSplitPreview(): List<Entry> {
+        val startMs = currentStartMs(now)
+        val endMs = startMs + elapsedMs
+        return buildRoundEntries(startMs, endMs, data.pet, data.workMin, data.tag, dead = false, idGen = { "" })
+    }
+
     private fun finishWork(dead: Boolean) {
         Notifier.cancelSuccess(getApplication())
+        now = System.currentTimeMillis()
+        val startMs = currentStartMs(now)
+        val el = elapsedMs
+        val endMs = startMs + el
         pause()
-        val workSec = Math.round(elapsedMs / 1000.0).toInt()
+        val workSec = Math.round(el / 1000.0).toInt()
         val targetMin = data.workMin
         result = RoundResult(
             dead = dead,
@@ -352,6 +368,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             targetMin = targetMin,
             overSec = maxOf(0, workSec - targetMin * 60),
             tag = data.tag,
+            startMs = startMs,
+            endMs = endMs,
         )
     }
 
@@ -359,40 +377,41 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun finishSuccess(goBreak: Boolean) {
         if (!inOvertime) return
         now = System.currentTimeMillis()
-        val workSec = Math.round(elapsedMs / 1000.0).toInt()
+        val startMs = currentStartMs(now)
+        val el = elapsedMs
+        val endMs = startMs + el
+        val workSec = Math.round(el / 1000.0).toInt()
         val targetMin = data.workMin
-        result = RoundResult(false, data.pet, workSec, targetMin, maxOf(0, workSec - targetMin * 60), data.tag)
+        result = RoundResult(
+            dead = false,
+            sp = data.pet,
+            workSec = workSec,
+            targetMin = targetMin,
+            overSec = maxOf(0, workSec - targetMin * 60),
+            tag = data.tag,
+            startMs = startMs,
+            endMs = endMs,
+        )
         recordResult(goBreak)
     }
 
-    /** Save the round shown in the popup, then go home or straight into a short break. */
+    /** Save the round shown in the popup (split per day if it crossed midnight), then go home or into a short break. */
     fun recordResult(goBreak: Boolean) {
         val r = result ?: return
         result = null
-        val nowMs = System.currentTimeMillis()
-        val today = dayKey(nowMs)
+        val entries = buildRoundEntries(
+            startMs = r.startMs,
+            endMs = r.endMs,
+            sp = r.sp,
+            targetMin = r.targetMin,
+            tag = r.tag,
+            dead = r.dead,
+        )
         update { d ->
-            // seconds are dropped: a round counts whole minutes only, so rounds always add up to the totals
-            val sec = r.workSec / 60 * 60
-            val entry = Entry(id = java.util.UUID.randomUUID().toString(), sp = r.sp, ts = nowMs, workSec = sec, targetMin = r.targetMin, tag = r.tag, dead = r.dead)
-            var n = d.copy(
-                collection = d.collection + entry,
-                dailyWorkSec = d.dailyWorkSec + (today to (d.dailyWorkSec[today] ?: 0) + sec),
-            )
-            // every round counts, a given-up one (grave) too; only the streak needs a living dino
-            n = n.copy(
-                totalPomos = d.totalPomos + 1,
-                dailyPomos = d.dailyPomos + (today to (d.dailyPomos[today] ?: 0) + 1),
-            )
-            if (!r.dead) {
-                if (d.lastDay != today) {
-                    val y = LocalDate.parse(today).minusDays(1).toString()
-                    n = n.copy(streak = if (d.lastDay == y) d.streak + 1 else 1, lastDay = today)
-                }
-            }
-            n
+            // seconds are dropped in buildRoundEntries: whole minutes per day, rebuilt via recomputed()
+            d.copy(collection = (d.collection + entries).sortedBy { it.ts }).recomputed()
         }
-        todaySel = data.collection.size - 1
+        todaySel = data.entriesOn(todayKey()).lastOrNull() ?: -1
         syncNow(quiet = true)   // share the new round with the other phones right away
         if (goBreak) {
             switchMode(MODE_SHORT)
@@ -400,7 +419,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             fx = FxEvent(Fx.BREAK)
         } else {
             switchMode(MODE_WORK)
-            showToast("บันทึกแล้ว · เรียนไป ${r.workSec / 60} นาที")
+            val msg = if (entries.size > 1) {
+                "บันทึกแล้ว · แยก ${entries.size} วัน (${entries.joinToString(" + ") { "${it.workSec / 60}" }} นาที)"
+            } else {
+                "บันทึกแล้ว · เรียนไป ${entries.sumOf { it.workSec } / 60} นาที"
+            }
+            showToast(msg)
         }
     }
 

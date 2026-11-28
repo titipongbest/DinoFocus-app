@@ -66,6 +66,7 @@ import com.titipong.dinofocus.AppViewModel
 import com.titipong.dinofocus.Dinos
 import com.titipong.dinofocus.NO_TAG_COLOR
 import com.titipong.dinofocus.RoundResult
+import com.titipong.dinofocus.buildRoundEntries
 import com.titipong.dinofocus.fmtClock
 
 @Composable
@@ -160,7 +161,16 @@ fun ResultDialog(vm: AppViewModel, r: RoundResult) {
                         )
                     }
                 }
-                Text(if (r.dead) "หลุมศพจะอยู่บนพื้นหญ้าของวันนี้" else "ได้รับไดโนเสาร์", color = p.muted, fontSize = 12.sp)
+                val split = remember(r) {
+                    buildRoundEntries(r.startMs, r.endMs, r.sp, r.targetMin, r.tag, r.dead, idGen = { "" })
+                }
+                val hint = when {
+                    split.size > 1 && r.dead -> "ข้ามวัน · จะบันทึกหลุมศพแยก ${split.size} วัน (${split.joinToString(" + ") { "${it.workSec / 60}" }} นาที)"
+                    split.size > 1 -> "ข้ามวัน · จะได้รับไดโนเสาร์แยก ${split.size} ตัว (${split.joinToString(" + ") { "${it.workSec / 60}" }} นาที)"
+                    r.dead -> "หลุมศพจะอยู่บนพื้นหญ้าของวันนี้"
+                    else -> "ได้รับไดโนเสาร์"
+                }
+                Text(hint, color = p.muted, fontSize = 12.sp, textAlign = TextAlign.Center)
                 if (r.dead) FallingGrave() else Box(contentAlignment = Alignment.Center) {
                     SpriteImage(r.sp, 120.dp, Modifier.offset(y = bounce.dp))
                     if (sp.rarity == Rarity.LEGENDARY) Sparkles(Modifier.matchParentSize(), count = 7)
@@ -393,7 +403,13 @@ fun SuccessDialog(vm: AppViewModel) {
                     }
                     if (!vm.atCap) Text("นับได้สูงสุด 90 นาที", color = p.muted, fontSize = 11.sp)
                 }
-                Text("กดเสร็จสิ้นเพื่อบันทึกไดโนเสาร์พร้อมเวลา", color = p.muted, fontSize = 12.sp, textAlign = TextAlign.Center)
+                val split = vm.activeSplitPreview()
+                val saveHint = if (split.size > 1) {
+                    "ข้ามวัน · กดเสร็จสิ้นเพื่อบันทึกแยกเป็น ${split.size} ตัว (${split.joinToString(" + ") { "${it.workSec / 60}" }} นาที)"
+                } else {
+                    "กดเสร็จสิ้นเพื่อบันทึกไดโนเสาร์พร้อมเวลา"
+                }
+                Text(saveHint, color = p.muted, fontSize = 12.sp, textAlign = TextAlign.Center)
                 FinishButtons(onFinish = { vm.finishSuccess(goBreak = false) }, onBreak = { vm.finishSuccess(goBreak = true) })
             }
             Confetti(Modifier.matchParentSize())
